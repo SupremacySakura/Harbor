@@ -807,3 +807,99 @@ fn terminal_events_serialize_with_the_frontend_camel_case_contract() {
         })
     );
 }
+
+#[tokio::test]
+async fn cancelling_open_eight_times_never_leaks_session_slots() {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    #[derive(Clone)]
+    struct SwitchablePendingBackend {
+        inner: InMemoryShellBackend,
+        hang: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ShellBackend for SwitchablePendingBackend {
+        async fn open(
+            &self,
+            session_id: Id,
+            connection: &ConnectionHandle,
+            size: PtySize,
+        ) -> Result<ShellEventReceiver, opspilot_domain::CoreError> {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.open(session_id, connection, size).await
+        }
+
+        async fn open_command(
+            &self,
+            session_id: Id,
+            connection: &ConnectionHandle,
+            size: PtySize,
+            command: &TerminalCommand,
+        ) -> Result<ShellEventReceiver, opspilot_domain::CoreError> {
+            if self.hang.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner
+                .open_command(session_id, connection, size, command)
+                .await
+        }
+
+        async fn write(
+            &self,
+            session_id: Id,
+            bytes: &[u8],
+        ) -> Result<(), opspilot_domain::CoreError> {
+            self.inner.write(session_id, bytes).await
+        }
+
+        async fn resize(
+            &self,
+            session_id: Id,
+            size: PtySize,
+        ) -> Result<(), opspilot_domain::CoreError> {
+            self.inner.resize(session_id, size).await
+        }
+
+        async fn close(&self, session_id: Id) -> Result<(), opspilot_domain::CoreError> {
+            self.inner.close(session_id).await
+        }
+    }
+
+    let hang = Arc::new(AtomicBool::new(true));
+    let backend = SwitchablePendingBackend {
+        inner: InMemoryShellBackend::new(),
+        hang: hang.clone(),
+    };
+    let manager = TerminalManager::new(backend);
+    let connection = ConnectionHandle::new(Id::new(), Id::new());
+    manager.register_connection(&connection).await.unwrap();
+
+    for attempt in 0..opspilot_ssh_core::MAX_TERMINAL_SESSIONS_PER_SERVER {
+        let result = tokio::time::timeout(
+            Duration::from_millis(10),
+            manager.open(connection.clone(), PtySize::try_new(80, 24).unwrap()),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "attempt {attempt} should have timed out and been cancelled"
+        );
+        assert!(
+            manager.active_session_ids().await.is_empty(),
+            "cancelled open must release its reservation synchronously"
+        );
+    }
+
+    hang.store(false, Ordering::SeqCst);
+    let session = manager
+        .open(connection, PtySize::try_new(80, 24).unwrap())
+        .await
+        .expect("9th open must succeed because cancelled opens leaked zero slots");
+    assert_eq!(manager.active_session_ids().await, vec![session.id()]);
+}

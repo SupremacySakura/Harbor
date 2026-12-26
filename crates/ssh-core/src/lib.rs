@@ -11,7 +11,7 @@ mod russh_backend;
 mod sftp;
 mod terminal;
 
-pub use auth::{AuthRequest, AuthResolver, ResolvedAuth};
+pub use auth::{AuthRequest, AuthResolver, ResolvedAuth, validate_private_key_material};
 pub use connection::{ConnectionEvent, ConnectionMachine, ConnectionState};
 pub use known_hosts::{HostEndpoint, HostKeyDecision, HostKeyVerifier, HostPublicKey};
 pub use openssh::{

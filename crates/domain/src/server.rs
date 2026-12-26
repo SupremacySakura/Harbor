@@ -36,10 +36,10 @@ impl Host {
     }
 }
 
-impl TryFrom<&str> for Host {
-    type Error = CoreError;
+impl std::str::FromStr for Host {
+    type Err = CoreError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = normalized_required(value, "host")?.to_lowercase();
         if value.contains("://")
             || value
@@ -52,6 +52,15 @@ impl TryFrom<&str> for Host {
         }
 
         Ok(Self(value))
+    }
+}
+
+#[allow(clippy::try_from_instead_of_from_str)]
+impl TryFrom<&str> for Host {
+    type Error = CoreError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

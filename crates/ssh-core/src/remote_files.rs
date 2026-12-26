@@ -4,15 +4,18 @@ use async_trait::async_trait;
 use opspilot_domain::{CoreError, CoreErrorCode};
 use opspilot_secrets::SecretStore;
 use russh_sftp::{
-    client::{SftpSession, error::Error as SftpError},
-    protocol::{FileAttributes, OpenFlags, StatusCode},
+    client::{RawSftpSession, error::Error as SftpError},
+    protocol::{FileAttributes, OpenFlags, Packet, StatusCode},
+    ser,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::{ConnectionHandle, RemoteDirectoryPath, RemotePath, RusshConnectionManager};
+use crate::{
+    ConnectionHandle, RemoteDirectoryPath, RemotePath, RusshConnectionManager,
+    russh_backend::SftpExtensions,
+};
 
 pub const MAX_EDITABLE_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_EDIT_WRITE_BYTES: u64 = 4 * 1024 * 1024;
@@ -120,6 +123,14 @@ pub trait ScopedSftp: Send + Sync {
         permissions: Option<u32>,
     ) -> Result<(), CreateFileFailure>;
     async fn rename(&self, source: &RemotePath, destination: &RemotePath) -> Result<(), CoreError>;
+    /// Atomically replaces `destination` with `source` using OpenSSH `posix-rename@openssh.com`.
+    /// Must fail closed with `CapabilityUnavailable` when the server does not support the extension;
+    /// callers must never fall back to SFTP v3 `rename` over an existing target.
+    async fn replace_file(
+        &self,
+        source: &RemotePath,
+        destination: &RemotePath,
+    ) -> Result<(), CoreError>;
     async fn hardlink(
         &self,
         source: &RemotePath,
@@ -1154,7 +1165,7 @@ async fn write_with_session(
                 false,
             ));
         }
-        session.rename(&temp, path).await
+        session.replace_file(&temp, path).await
     }
     .await;
 
@@ -1335,6 +1346,50 @@ impl<S> RusshSftpConnector<S> {
     }
 }
 
+const POSIX_RENAME_EXTENSION: &str = "posix-rename@openssh.com";
+const POSIX_RENAME_UNSUPPORTED_MESSAGE: &str =
+    "SFTP 服务器不支持 posix-rename@openssh.com 原子覆盖，未写入远程文件，原文件与草稿已保留";
+
+#[derive(Debug, Serialize)]
+struct PosixRenameExtension<'a> {
+    oldpath: &'a str,
+    newpath: &'a str,
+}
+
+fn encode_posix_rename_payload(source: &str, destination: &str) -> Result<Vec<u8>, CoreError> {
+    ser::to_bytes(&PosixRenameExtension {
+        oldpath: source,
+        newpath: destination,
+    })
+    .map(|bytes| bytes.to_vec())
+    .map_err(|_| {
+        CoreError::new(
+            CoreErrorCode::Internal,
+            "编码 posix-rename@openssh.com 请求失败",
+            false,
+        )
+    })
+}
+
+fn posix_rename_unsupported_error() -> CoreError {
+    CoreError::new(
+        CoreErrorCode::CapabilityUnavailable,
+        POSIX_RENAME_UNSUPPORTED_MESSAGE,
+        false,
+    )
+}
+
+fn map_posix_rename_response(packet: Packet) -> Result<(), CoreError> {
+    match packet {
+        Packet::Status(status) if status.status_code == StatusCode::Ok => Ok(()),
+        Packet::Status(status) if status.status_code == StatusCode::OpUnsupported => {
+            Err(posix_rename_unsupported_error())
+        }
+        Packet::Status(status) => Err(sftp_error("原子替换远程文件", SftpError::Status(status))),
+        _ => Err(sftp_error("原子替换远程文件", SftpError::UnexpectedPacket)),
+    }
+}
+
 #[async_trait]
 impl<S> SftpConnector for RusshSftpConnector<S>
 where
@@ -1344,19 +1399,23 @@ where
         &self,
         connection: &ConnectionHandle,
     ) -> Result<Box<dyn ScopedSftp>, CoreError> {
-        let session = self.manager.open_sftp(connection).await?;
-        Ok(Box::new(RusshScopedSftp { session }))
+        let (session, extensions) = self.manager.open_raw_sftp(connection).await?;
+        Ok(Box::new(RusshScopedSftp {
+            session,
+            extensions,
+        }))
     }
 }
 
 struct RusshScopedSftp {
-    session: SftpSession,
+    session: Arc<RawSftpSession>,
+    extensions: SftpExtensions,
 }
 
 impl RusshScopedSftp {
     async fn cleanup_created_file(&self, path: &RemotePath) -> Option<String> {
-        match self.session.remove_file(path.as_str()).await {
-            Ok(()) => None,
+        match self.session.remove(path.as_str()).await {
+            Ok(_) => None,
             Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => None,
             Err(_) => Some(path.as_str().to_owned()),
         }
@@ -1369,16 +1428,35 @@ impl ScopedSftp for RusshScopedSftp {
         &self,
         path: &RemoteDirectoryPath,
     ) -> Result<Vec<ScopedDirectoryEntry>, CoreError> {
-        let mut entries = self
+        let handle = self
             .session
-            .read_dir(path.as_str())
+            .opendir(path.as_str())
             .await
             .map_err(|error| sftp_error("读取远程目录", error))?
-            .map(|entry| ScopedDirectoryEntry {
-                name: entry.file_name(),
-                metadata: scoped_metadata(entry.metadata()),
-            })
-            .collect::<Vec<_>>();
+            .handle;
+        let mut entries = Vec::new();
+        let read_result = loop {
+            match self.session.readdir(handle.as_str()).await {
+                Ok(name) => {
+                    for entry in name.files {
+                        if entry.filename == "." || entry.filename == ".." {
+                            continue;
+                        }
+                        entries.push(ScopedDirectoryEntry {
+                            name: entry.filename,
+                            metadata: scoped_metadata(entry.attrs),
+                        });
+                    }
+                }
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    break Ok(());
+                }
+                Err(error) => break Err(sftp_error("读取远程目录", error)),
+            }
+        };
+        let close_result = self.session.close(handle).await;
+        read_result?;
+        close_result.map_err(|error| sftp_error("关闭远程目录句柄", error))?;
         entries.sort_by(|left, right| {
             left.name
                 .to_lowercase()
@@ -1392,8 +1470,8 @@ impl ScopedSftp for RusshScopedSftp {
         &self,
         path: &RemoteDirectoryPath,
     ) -> Result<Option<ScopedMetadata>, CoreError> {
-        match self.session.symlink_metadata(path.as_str()).await {
-            Ok(metadata) => Ok(Some(scoped_metadata(metadata))),
+        match self.session.lstat(path.as_str()).await {
+            Ok(attrs) => Ok(Some(scoped_metadata(attrs.attrs))),
             Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                 Ok(None)
             }
@@ -1405,8 +1483,8 @@ impl ScopedSftp for RusshScopedSftp {
         &self,
         path: &RemotePath,
     ) -> Result<Option<ScopedMetadata>, CoreError> {
-        match self.session.symlink_metadata(path.as_str()).await {
-            Ok(metadata) => Ok(Some(scoped_metadata(metadata))),
+        match self.session.lstat(path.as_str()).await {
+            Ok(attrs) => Ok(Some(scoped_metadata(attrs.attrs))),
             Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                 Ok(None)
             }
@@ -1415,51 +1493,65 @@ impl ScopedSftp for RusshScopedSftp {
     }
 
     async fn read_file(&self, path: &RemotePath, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
-        let mut file = self
+        let handle = self
             .session
-            .open(path.as_str())
+            .open(path.as_str(), OpenFlags::READ, FileAttributes::empty())
             .await
-            .map_err(|error| sftp_error("打开远程文件", error))?;
-        let path_metadata = self
-            .session
-            .symlink_metadata(path.as_str())
-            .await
-            .map_err(|error| sftp_error("读取远程文件属性", error))?;
-        if !path_metadata.is_regular() || path_metadata.is_symlink() {
-            return Err(validation("只能读取普通远程文件"));
-        }
-        let metadata = file
-            .metadata()
-            .await
-            .map_err(|error| sftp_error("读取远程文件属性", error))?;
-        if !metadata.is_regular() || metadata.is_symlink() {
-            return Err(validation("只能读取普通远程文件"));
-        }
-        if metadata.len() > max_bytes {
-            return Err(validation("远程文件超过允许的读取上限"));
-        }
-        let mut bytes = Vec::with_capacity(metadata.len().min(max_bytes) as usize);
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = file
-                .read(&mut buffer)
+            .map_err(|error| sftp_error("打开远程文件", error))?
+            .handle;
+        let read_result = async {
+            let path_metadata = self
+                .session
+                .lstat(path.as_str())
                 .await
-                .map_err(|error| io_error("读取远程文件", error))?;
-            if read == 0 {
-                break;
+                .map_err(|error| sftp_error("读取远程文件属性", error))?
+                .attrs;
+            if !path_metadata.is_regular() || path_metadata.is_symlink() {
+                return Err(validation("只能读取普通远程文件"));
             }
-            if bytes.len() as u64 + read as u64 > max_bytes {
-                return Err(CoreError::new(
-                    CoreErrorCode::Conflict,
-                    "远程文件在读取期间超过允许上限",
-                    true,
-                ));
+            let metadata = self
+                .session
+                .fstat(handle.as_str())
+                .await
+                .map_err(|error| sftp_error("读取远程文件属性", error))?
+                .attrs;
+            if !metadata.is_regular() || metadata.is_symlink() {
+                return Err(validation("只能读取普通远程文件"));
             }
-            bytes.extend_from_slice(&buffer[..read]);
+            if metadata.len() > max_bytes {
+                return Err(validation("远程文件超过允许的读取上限"));
+            }
+            let chunk_size = self.extensions.max_read_len.max(1) as u32;
+            let mut bytes = Vec::with_capacity(metadata.len().min(max_bytes) as usize);
+            let mut offset = 0_u64;
+            loop {
+                match self.session.read(handle.as_str(), offset, chunk_size).await {
+                    Ok(chunk) => {
+                        if chunk.data.is_empty() {
+                            break;
+                        }
+                        if bytes.len() as u64 + chunk.data.len() as u64 > max_bytes {
+                            return Err(CoreError::new(
+                                CoreErrorCode::Conflict,
+                                "远程文件在读取期间超过允许上限",
+                                true,
+                            ));
+                        }
+                        offset = offset.saturating_add(chunk.data.len() as u64);
+                        bytes.extend_from_slice(&chunk.data);
+                    }
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break;
+                    }
+                    Err(error) => return Err(sftp_error("读取远程文件", error)),
+                }
+            }
+            Ok(bytes)
         }
-        file.close()
-            .await
-            .map_err(|error| io_error("关闭远程文件", error))?;
+        .await;
+        let close_result = self.session.close(handle).await;
+        let bytes = read_result?;
+        close_result.map_err(|error| sftp_error("关闭远程文件", error))?;
         Ok(bytes)
     }
 
@@ -1471,22 +1563,22 @@ impl ScopedSftp for RusshScopedSftp {
     ) -> Result<(), CreateFileFailure> {
         let mut attributes = FileAttributes::empty();
         attributes.permissions = permissions.map(|mode| mode & 0o7777);
-        let mut file = match self
+        let handle = match self
             .session
-            .open_with_flags_and_attributes(
+            .open(
                 path.as_str(),
                 OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
                 attributes,
             )
             .await
         {
-            Ok(file) => file,
+            Ok(handle) => handle.handle,
             Err(error) => {
                 let error = sftp_error("创建远程临时文件", error);
                 if error.code() == CoreErrorCode::Conflict {
                     return Err(CreateFileFailure::collision(error));
                 }
-                return Err(match self.session.symlink_metadata(path.as_str()).await {
+                return Err(match self.session.lstat(path.as_str()).await {
                     Err(SftpError::Status(status))
                         if status.status_code == StatusCode::NoSuchFile =>
                     {
@@ -1499,24 +1591,35 @@ impl ScopedSftp for RusshScopedSftp {
                 });
             }
         };
-        if let Err(error) = file.write_all(bytes).await {
-            drop(file);
-            let error = io_error("写入远程临时文件", error);
-            return Err(match self.cleanup_created_file(path).await {
-                Some(residual) => CreateFileFailure::with_residual(error, residual),
-                None => CreateFileFailure::new(error),
-            });
+        let chunk_size = self.extensions.max_write_len.max(1);
+        let mut offset = 0_u64;
+        for chunk in bytes.chunks(chunk_size) {
+            if let Err(error) = self
+                .session
+                .write(handle.as_str(), offset, chunk.to_vec())
+                .await
+            {
+                let _ = self.session.close(handle).await;
+                let error = sftp_error("写入远程临时文件", error);
+                return Err(match self.cleanup_created_file(path).await {
+                    Some(residual) => CreateFileFailure::with_residual(error, residual),
+                    None => CreateFileFailure::new(error),
+                });
+            }
+            offset = offset.saturating_add(chunk.len() as u64);
         }
-        if let Err(error) = file.sync_all().await {
-            drop(file);
+        if self.extensions.fsync
+            && let Err(error) = self.session.fsync(handle.as_str()).await
+        {
+            let _ = self.session.close(handle).await;
             let error = sftp_error("同步远程临时文件", error);
             return Err(match self.cleanup_created_file(path).await {
                 Some(residual) => CreateFileFailure::with_residual(error, residual),
                 None => CreateFileFailure::new(error),
             });
         }
-        if let Err(error) = file.close().await {
-            let error = io_error("关闭远程临时文件", error);
+        if let Err(error) = self.session.close(handle).await {
+            let error = sftp_error("关闭远程临时文件", error);
             return Err(match self.cleanup_created_file(path).await {
                 Some(residual) => CreateFileFailure::with_residual(error, residual),
                 None => CreateFileFailure::new(error),
@@ -1529,7 +1632,25 @@ impl ScopedSftp for RusshScopedSftp {
         self.session
             .rename(source.as_str(), destination.as_str())
             .await
-            .map_err(|error| sftp_error("替换远程文件", error))
+            .map(|_| ())
+            .map_err(|error| sftp_error("重命名远程文件", error))
+    }
+
+    async fn replace_file(
+        &self,
+        source: &RemotePath,
+        destination: &RemotePath,
+    ) -> Result<(), CoreError> {
+        if !self.extensions.posix_rename {
+            return Err(posix_rename_unsupported_error());
+        }
+        let payload = encode_posix_rename_payload(source.as_str(), destination.as_str())?;
+        let packet = self
+            .session
+            .extended(POSIX_RENAME_EXTENSION, payload)
+            .await
+            .map_err(|error| sftp_error("原子替换远程文件", error))?;
+        map_posix_rename_response(packet)
     }
 
     async fn hardlink(
@@ -1537,42 +1658,48 @@ impl ScopedSftp for RusshScopedSftp {
         source: &RemotePath,
         destination: &RemotePath,
     ) -> Result<bool, CoreError> {
+        if !self.extensions.hardlink {
+            return Ok(false);
+        }
         self.session
             .hardlink(source.as_str(), destination.as_str())
             .await
+            .map(|_| true)
             .map_err(|error| sftp_error("创建远程硬链接", error))
     }
 
     async fn create_dir(&self, path: &RemotePath) -> Result<(), CoreError> {
         self.session
-            .create_dir(path.as_str())
+            .mkdir(path.as_str(), FileAttributes::empty())
             .await
+            .map(|_| ())
             .map_err(|error| sftp_error("创建远程目录", error))
     }
 
     async fn remove_file(&self, path: &RemotePath) -> Result<(), CoreError> {
         self.session
-            .remove_file(path.as_str())
+            .remove(path.as_str())
             .await
+            .map(|_| ())
             .map_err(|error| sftp_error("删除远程文件", error))
     }
 
     async fn remove_dir(&self, path: &RemotePath) -> Result<(), CoreError> {
         self.session
-            .remove_dir(path.as_str())
+            .rmdir(path.as_str())
             .await
+            .map(|_| ())
             .map_err(remove_dir_error)
     }
 
     async fn close(&self) -> Result<(), CoreError> {
         self.session
-            .close()
-            .await
+            .close_session()
             .map_err(|error| sftp_error("关闭 SFTP 会话", error))
     }
 }
 
-fn scoped_metadata(metadata: russh_sftp::client::fs::Metadata) -> ScopedMetadata {
+fn scoped_metadata(metadata: FileAttributes) -> ScopedMetadata {
     let kind = if metadata.is_dir() {
         RemoteFileKind::Directory
     } else if metadata.is_symlink() {
@@ -1649,71 +1776,44 @@ fn remove_dir_error(error: SftpError) -> CoreError {
     }
 }
 
-fn io_error(context: &str, error: std::io::Error) -> CoreError {
-    use std::io::ErrorKind;
-
-    match error.kind() {
-        ErrorKind::PermissionDenied => CoreError::new(
-            CoreErrorCode::RemotePermission,
-            format!("{context}失败：没有权限访问该远程路径"),
-            false,
-        ),
-        ErrorKind::NotFound => CoreError::new(
-            CoreErrorCode::NotFound,
-            format!("{context}失败：远程文件不存在"),
-            false,
-        ),
-        ErrorKind::TimedOut | ErrorKind::WouldBlock => CoreError::new(
-            CoreErrorCode::Timeout,
-            format!("{context}超时，请重试"),
-            true,
-        ),
-        ErrorKind::BrokenPipe
-        | ErrorKind::ConnectionReset
-        | ErrorKind::ConnectionAborted
-        | ErrorKind::NotConnected
-        | ErrorKind::UnexpectedEof => CoreError::new(
-            CoreErrorCode::SshConnection,
-            format!("{context}时 SFTP 通道中断，请重新连接"),
-            true,
-        ),
-        _ => CoreError::new(
-            CoreErrorCode::Internal,
-            format!("{context}失败，请稍后重试"),
-            false,
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::{Error, ErrorKind};
-
     use opspilot_domain::CoreErrorCode;
+    use russh_sftp::protocol::{Packet, Status, StatusCode};
 
-    use super::io_error;
+    use super::{
+        POSIX_RENAME_UNSUPPORTED_MESSAGE, encode_posix_rename_payload, map_posix_rename_response,
+    };
 
     #[test]
-    fn file_io_errors_do_not_all_look_like_a_dropped_connection() {
-        assert_eq!(
-            io_error("读取远程文件", Error::from(ErrorKind::PermissionDenied)).code(),
-            CoreErrorCode::RemotePermission
-        );
-        assert_eq!(
-            io_error("读取远程文件", Error::from(ErrorKind::NotFound)).code(),
-            CoreErrorCode::NotFound
-        );
-        assert_eq!(
-            io_error("读取远程文件", Error::from(ErrorKind::TimedOut)).code(),
-            CoreErrorCode::Timeout
-        );
-        assert_eq!(
-            io_error("读取远程文件", Error::from(ErrorKind::BrokenPipe)).code(),
-            CoreErrorCode::SshConnection
-        );
-        assert_eq!(
-            io_error("读取远程文件", Error::other("remote status failure")).code(),
-            CoreErrorCode::Internal
-        );
+    fn posix_rename_payload_encodes_ssh_length_prefixed_paths() {
+        let payload = encode_posix_rename_payload("/etc/app.tmp", "/etc/app.conf").unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&(12_u32).to_be_bytes());
+        expected.extend_from_slice(b"/etc/app.tmp");
+        expected.extend_from_slice(&(13_u32).to_be_bytes());
+        expected.extend_from_slice(b"/etc/app.conf");
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn posix_rename_response_maps_ok_and_unsupported_without_fallback() {
+        let ok = Packet::Status(Status {
+            id: 1,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        });
+        assert!(map_posix_rename_response(ok).is_ok());
+
+        let unsupported = Packet::Status(Status {
+            id: 2,
+            status_code: StatusCode::OpUnsupported,
+            error_message: "unsupported".to_owned(),
+            language_tag: String::new(),
+        });
+        let err = map_posix_rename_response(unsupported).unwrap_err();
+        assert_eq!(err.code(), CoreErrorCode::CapabilityUnavailable);
+        assert_eq!(err.message(), POSIX_RENAME_UNSUPPORTED_MESSAGE);
     }
 }

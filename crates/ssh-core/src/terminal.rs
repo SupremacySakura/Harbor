@@ -182,11 +182,39 @@ struct SessionState {
 #[derive(Clone)]
 pub struct TerminalManager<B> {
     backend: B,
-    sessions: Arc<Mutex<HashMap<Id, SessionState>>>,
+    sessions: Arc<StdMutex<HashMap<Id, SessionState>>>,
     connections: Arc<Mutex<HashMap<Id, Id>>>,
     connection_locks: Arc<Mutex<HashMap<Id, Arc<Mutex<()>>>>>,
     events: mpsc::Sender<TerminalEvent>,
     event_receiver: Arc<StdMutex<Option<mpsc::Receiver<TerminalEvent>>>>,
+}
+
+struct SessionReservationGuard {
+    sessions: Arc<StdMutex<HashMap<Id, SessionState>>>,
+    session_id: Id,
+    committed: bool,
+}
+
+impl SessionReservationGuard {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SessionReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            lock_sessions(&self.sessions).remove(&self.session_id);
+        }
+    }
+}
+
+fn lock_sessions(
+    sessions: &StdMutex<HashMap<Id, SessionState>>,
+) -> std::sync::MutexGuard<'_, HashMap<Id, SessionState>> {
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl<B> TerminalManager<B>
@@ -197,7 +225,7 @@ where
         let (events, event_receiver) = mpsc::channel(TERMINAL_EVENT_QUEUE_CAPACITY);
         Self {
             backend,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
             connection_locks: Arc::new(Mutex::new(HashMap::new())),
             events,
@@ -275,7 +303,7 @@ where
         };
         let event_lock = Arc::new(Mutex::new(()));
         {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = lock_sessions(&self.sessions);
             let session_count = sessions
                 .values()
                 .filter(|state| state.session.connection.server_id == session.connection.server_id)
@@ -298,6 +326,13 @@ where
                 },
             );
         }
+        // Cancel-safe RAII reservation: if this future is dropped mid-await or
+        // the backend open fails, the slot is synchronously released on Drop.
+        let mut reservation = SessionReservationGuard {
+            sessions: self.sessions.clone(),
+            session_id: session.id,
+            committed: false,
+        };
 
         let events = match command {
             Some(command) => {
@@ -310,14 +345,8 @@ where
                     .open(session.id, &session.connection, size)
                     .await
             }
-        };
-        let events = match events {
-            Ok(events) => events,
-            Err(error) => {
-                self.sessions.lock().await.remove(&session.id);
-                return Err(error);
-            }
-        };
+        }?;
+        reservation.commit();
         self.forward_events(session.id, event_lock, events);
         Ok(session)
     }
@@ -378,7 +407,7 @@ where
         let _connection_guard = connection_lock.lock().await;
         self.require_registered_connection(connection).await?;
         let session_ids = {
-            let sessions = self.sessions.lock().await;
+            let sessions = lock_sessions(&self.sessions);
             sessions
                 .values()
                 .filter(|state| state.session.connection == *connection)
@@ -420,7 +449,7 @@ where
             .await;
         let _connection_guard = connection_lock.lock().await;
         let sessions_to_close = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = lock_sessions(&self.sessions);
             let sessions_to_close = sessions
                 .values()
                 .filter(|state| state.session.connection == *connection)
@@ -450,10 +479,7 @@ where
     }
 
     pub async fn close_all(&self) -> Result<usize, CoreError> {
-        let session_ids = self
-            .sessions
-            .lock()
-            .await
+        let session_ids = lock_sessions(&self.sessions)
             .keys()
             .copied()
             .collect::<Vec<_>>();
@@ -484,7 +510,7 @@ where
 
     pub async fn discard_all(&self) -> usize {
         let sessions_to_close = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = lock_sessions(&self.sessions);
             let sessions_to_close = sessions
                 .values()
                 .map(|state| (state.session.id, state.event_lock.clone()))
@@ -503,13 +529,11 @@ where
     }
 
     pub async fn active_session_ids(&self) -> Vec<Id> {
-        self.sessions.lock().await.keys().copied().collect()
+        lock_sessions(&self.sessions).keys().copied().collect()
     }
 
     pub async fn connection_for_session(&self, session_id: Id) -> Option<ConnectionHandle> {
-        self.sessions
-            .lock()
-            .await
+        lock_sessions(&self.sessions)
             .get(&session_id)
             .map(|state| state.session.connection.clone())
     }
@@ -520,18 +544,18 @@ where
         reason: TerminalCloseReason,
     ) -> Result<(), CoreError> {
         let event_lock = {
-            let sessions = self.sessions.lock().await;
+            let sessions = lock_sessions(&self.sessions);
             let Some(state) = sessions.get(&session_id) else {
                 return Ok(());
             };
             state.event_lock.clone()
         };
         let _event_guard = event_lock.lock().await;
-        if !self.sessions.lock().await.contains_key(&session_id) {
+        if !lock_sessions(&self.sessions).contains_key(&session_id) {
             return Ok(());
         }
         self.backend.close(session_id).await?;
-        if self.sessions.lock().await.remove(&session_id).is_some() {
+        if lock_sessions(&self.sessions).remove(&session_id).is_some() {
             self.emit_closed(session_id, reason, None).await;
         }
         Ok(())
@@ -550,28 +574,29 @@ where
                 match receiver.recv().await {
                     Ok(ShellEvent::Data { bytes }) => {
                         let _event_guard = event_lock.lock().await;
-                        let mut sessions = sessions.lock().await;
-                        let Some(state) = sessions.get_mut(&session_id) else {
-                            break;
+                        let data = {
+                            let mut sessions = lock_sessions(&sessions);
+                            let Some(state) = sessions.get_mut(&session_id) else {
+                                break;
+                            };
+                            let Some(sequence) = state.sequence.checked_add(1) else {
+                                sessions.remove(&session_id);
+                                break;
+                            };
+                            state.sequence = sequence;
+                            TerminalEvent::Data(TerminalData {
+                                terminal_session_id: session_id,
+                                sequence,
+                                bytes,
+                            })
                         };
-                        let Some(sequence) = state.sequence.checked_add(1) else {
-                            sessions.remove(&session_id);
-                            break;
-                        };
-                        state.sequence = sequence;
-                        let data = TerminalEvent::Data(TerminalData {
-                            terminal_session_id: session_id,
-                            sequence,
-                            bytes,
-                        });
-                        drop(sessions);
                         if events.send(data).await.is_err() {
                             break;
                         }
                     }
                     Ok(ShellEvent::Closed { exit_status }) => {
                         let _event_guard = event_lock.lock().await;
-                        if sessions.lock().await.remove(&session_id).is_none() {
+                        if lock_sessions(&sessions).remove(&session_id).is_none() {
                             break;
                         }
                         let reason = if exit_status.is_some() {
@@ -591,7 +616,7 @@ where
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         let _event_guard = event_lock.lock().await;
-                        if !sessions.lock().await.contains_key(&session_id) {
+                        if !lock_sessions(&sessions).contains_key(&session_id) {
                             break;
                         }
                         if events
@@ -657,7 +682,7 @@ where
     }
 
     async fn require_session(&self, session_id: Id) -> Result<(), CoreError> {
-        if self.sessions.lock().await.contains_key(&session_id) {
+        if lock_sessions(&self.sessions).contains_key(&session_id) {
             Ok(())
         } else {
             Err(not_found("terminal session"))

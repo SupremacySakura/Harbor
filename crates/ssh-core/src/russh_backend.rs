@@ -14,7 +14,10 @@ use russh::{
     client::{self, Handle, Msg},
     keys::{PrivateKeyWithHashAlg, agent::client::AgentClient},
 };
-use russh_sftp::client::SftpSession;
+use russh_sftp::{
+    client::{RawSftpSession, SftpSession, rawsession::Limits},
+    extensions,
+};
 use serde::Serialize;
 use tokio::sync::{Mutex, broadcast};
 
@@ -138,6 +141,47 @@ struct RegisteredClient {
     client: SharedClient,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SftpExtensions {
+    pub hardlink: bool,
+    pub posix_rename: bool,
+    pub fsync: bool,
+    pub max_read_len: usize,
+    pub max_write_len: usize,
+}
+
+const DEFAULT_SFTP_CHUNK_BYTES: usize = 64 * 1024;
+const SFTP_PACKET_OVERHEAD_BYTES: usize = 256;
+
+impl SftpExtensions {
+    fn from_init(has_extension: impl Fn(&str, &str) -> bool, limits: Option<Limits>) -> Self {
+        let mut max_read_len = DEFAULT_SFTP_CHUNK_BYTES;
+        let mut max_write_len = DEFAULT_SFTP_CHUNK_BYTES;
+        if let Some(limits) = limits {
+            if let Some(read_len) = limits.read_len {
+                max_read_len = max_read_len.min(read_len.clamp(1, usize::MAX as u64) as usize);
+            }
+            if let Some(write_len) = limits.write_len {
+                max_write_len = max_write_len.min(write_len.clamp(1, usize::MAX as u64) as usize);
+            }
+            if let Some(packet_len) = limits.packet_len {
+                let usable = packet_len
+                    .saturating_sub(SFTP_PACKET_OVERHEAD_BYTES as u64)
+                    .clamp(1, usize::MAX as u64) as usize;
+                max_read_len = max_read_len.min(usable);
+                max_write_len = max_write_len.min(usable);
+            }
+        }
+        Self {
+            hardlink: has_extension(extensions::HARDLINK, "1"),
+            posix_rename: has_extension("posix-rename@openssh.com", "1"),
+            fsync: has_extension(extensions::FSYNC, "1"),
+            max_read_len,
+            max_write_len,
+        }
+    }
+}
+
 pub struct RusshConnectionManager<S> {
     verifier: HostKeyVerifier,
     secret_store: Arc<S>,
@@ -225,6 +269,32 @@ where
         self.verifier.trust_pending(verification_id, endpoint).await
     }
 
+    pub async fn is_connection_alive(&self, handle: &ConnectionHandle) -> bool {
+        let client = {
+            let clients = self.clients.lock().await;
+            match clients.get(&handle.connection_id()) {
+                Some(registered) if registered.server_id == handle.server_id() => {
+                    registered.client.clone()
+                }
+                _ => return false,
+            }
+        };
+        if client.lock().await.is_closed() {
+            let mut clients = self.clients.lock().await;
+            let matches = clients
+                .get(&handle.connection_id())
+                .is_some_and(|registered| {
+                    registered.server_id == handle.server_id()
+                        && Arc::ptr_eq(&registered.client, &client)
+                });
+            if matches {
+                clients.remove(&handle.connection_id());
+            }
+            return false;
+        }
+        true
+    }
+
     pub async fn disconnect(&self, connection: &ConnectionHandle) -> Result<(), CoreError> {
         let registered = {
             let mut clients = self.clients.lock().await;
@@ -273,6 +343,48 @@ where
                     true,
                 )
             })
+    }
+
+    pub(crate) async fn open_raw_sftp(
+        &self,
+        connection: &ConnectionHandle,
+    ) -> Result<(Arc<RawSftpSession>, SftpExtensions), CoreError> {
+        let client = self.client(connection).await?;
+        let channel = client
+            .lock()
+            .await
+            .channel_open_session()
+            .await
+            .map_err(|error| ssh_error("open SFTP channel", error, true))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|error| ssh_error("start SFTP subsystem", error, true))?;
+        let mut session = RawSftpSession::new(channel.into_stream());
+        let version = session.init().await.map_err(|_error| {
+            CoreError::new(
+                CoreErrorCode::CapabilityUnavailable,
+                "远程文件子系统初始化失败",
+                true,
+            )
+        })?;
+        let has_extension =
+            |name: &str, ver: &str| version.extensions.get(name).is_some_and(|v| v == ver);
+        let limits = if has_extension(extensions::LIMITS, "1") {
+            let limits = Limits::from(session.limits().await.map_err(|_error| {
+                CoreError::new(
+                    CoreErrorCode::CapabilityUnavailable,
+                    "远程文件子系统初始化失败",
+                    true,
+                )
+            })?);
+            session.set_limits(limits);
+            Some(limits)
+        } else {
+            None
+        };
+        let sftp_extensions = SftpExtensions::from_init(has_extension, limits);
+        Ok((Arc::new(session), sftp_extensions))
     }
 
     /// Executes only command strings produced by the structured remote-command encoder.

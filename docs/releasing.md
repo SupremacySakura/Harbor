@@ -1,32 +1,31 @@
 # Harbor 发布流程
 
-Harbor 使用 GitHub Actions 的 tag 工作流发布桌面安装包。发布由 `vX.Y.Z` 标签触发，不依赖本地打包产物。
+Harbor 使用 GitHub Actions 的 tag 工作流与 `cargo-packager` 发布纯 Rust 桌面安装包（内含 `harbor-desktop` 桌面应用与伴生 `harbor` CLI）。发布由 `vX.Y.Z` 标签触发，不依赖本地打包产物。
 
 ## 发布前
 
-1. 同步更新以下版本号：
-   - `src-tauri/tauri.conf.json` 的 `version`
-   - `src-tauri/Cargo.toml` 的 `[package].version`
+1. 同步更新以下版本号（须与标签 `vX.Y.Z` 去除 `v` 前缀后完全一致，CI 会自动校验）：
+   - `apps/harbor-gpui/Cargo.toml` 的 `[package].version`
+   - `apps/harbor-cli/Cargo.toml` 的 `[package].version`
+   - `Packager.toml` 的 `version`
 2. 在 `CHANGELOG.md` 添加 `## [vX.Y.Z] - YYYY-MM-DD` 段落，说明相对上一版本的差异。
 3. 运行提交前检查：
 
    ```bash
-   pnpm lint
-   pnpm typecheck
-   pnpm test
-   pnpm test:integration
-   pnpm test:e2e:renderer
    cargo fmt --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
-   pnpm build:desktop
+   cargo build --release --locked -p harbor-gpui -p harbor-cli
    ```
 
-4. 验证标签与应用版本一致：
+4. （可选）本地验证打包配置：
 
    ```bash
-   node scripts/release-notes.mjs verify vX.Y.Z
+   cargo install cargo-packager --locked
+   cargo packager --release
    ```
+
+   打包配置文件为 [`Packager.toml`](../Packager.toml)，产物输出到 `dist/`。
 
 ## 创建标签与 Release
 
@@ -40,11 +39,14 @@ git push origin vX.Y.Z
 
 标签推送会触发 `.github/workflows/release.yml`：
 
-- 构建 macOS Apple Silicon `aarch64` DMG
-- 构建 macOS Intel `x64` DMG
-- 构建 Windows x64 NSIS 安装器与 MSI
-- 汇总安装包并生成 `SHA256SUMS.txt`
-- 根据 `CHANGELOG.md` 创建或更新 GitHub Release
+- 校验标签 `vX.Y.Z` 与 `apps/harbor-gpui/Cargo.toml`、`apps/harbor-cli/Cargo.toml`、`Packager.toml` 版本一致
+- 使用 `cargo build --release --locked` 构建 `harbor-gpui`（`harbor-desktop`）与 `harbor-cli`（`harbor`）
+- 调用 `cargo packager --release` 打包：
+  - macOS Apple Silicon（`aarch64-apple-darwin`）：`.dmg` 与 `.app.zip`
+  - macOS Intel（`x86_64-apple-darwin`）：`.dmg` 与 `.app.zip`
+  - Windows x64（`x86_64-pc-windows-msvc`）：WiX `.msi` 与 NSIS `.exe`
+- 校验产物数量（2 个 DMG、2 个 `.app.zip`、1 个 MSI、1 个 EXE）并生成 `SHA256SUMS.txt`
+- 从 `CHANGELOG.md` 提取对应版本段落，创建或更新 GitHub Release
 
 工作流也可在标签已存在后手动重跑：
 
@@ -60,7 +62,7 @@ gh workflow run release.yml -f tag=vX.Y.Z
 
 ## 发布后检查
 
-- Release 包含两个 macOS DMG、一个 Windows MSI、一个 Windows NSIS 安装器与 `SHA256SUMS.txt`。
+- Release 包含 2 个 macOS DMG、2 个 macOS `.app.zip`、1 个 Windows MSI、1 个 Windows NSIS 安装器与 `SHA256SUMS.txt`。
 - Release Notes 与 `CHANGELOG.md` 对应版本一致。
 - 下载安装包后校验：
 
@@ -68,4 +70,4 @@ gh workflow run release.yml -f tag=vX.Y.Z
   shasum -a 256 -c SHA256SUMS.txt
   ```
 
-- 在 macOS 与 Windows 各执行一次安装、首次启动、Keychain / Credential Manager 读写和真实 SSH 连接验收。
+- 在 macOS 与 Windows 各执行一次安装、首次启动、Keychain / Credential Manager 读写、真实 SSH 连接，以及伴生 `harbor status` / `harbor term` CLI 控制面与一键熔断验收。

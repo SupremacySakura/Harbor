@@ -71,6 +71,7 @@ struct FakeState {
     hardlink_fail_at: Option<usize>,
     hardlink_ambiguous_at: Option<usize>,
     hardlink_attempts: usize,
+    posix_rename_unsupported: bool,
     remove_failures: HashMap<String, CoreErrorCode>,
     remove_not_found_paths: HashSet<String>,
     fail_remove_contains: Option<String>,
@@ -106,6 +107,11 @@ impl FakeConnector {
 
     async fn hardlink_unsupported(self) -> Self {
         self.state.lock().await.hardlink_unsupported = true;
+        self
+    }
+
+    async fn posix_rename_unsupported(self) -> Self {
+        self.state.lock().await.posix_rename_unsupported = true;
         self
     }
 
@@ -362,6 +368,14 @@ impl ScopedSftp for FakeSession {
                 true,
             ));
         }
+        // Match SFTP v3 semantics: plain rename must fail if destination exists.
+        if state.nodes.contains_key(destination) {
+            return Err(CoreError::new(
+                CoreErrorCode::Conflict,
+                "target exists",
+                false,
+            ));
+        }
         if state.rename_leaves_source {
             let node = state.nodes.get(source).cloned().ok_or_else(not_found)?;
             state.nodes.insert(destination.to_owned(), node);
@@ -382,6 +396,45 @@ impl ScopedSftp for FakeSession {
                 state.nodes.insert(format!("{destination}/{suffix}"), moved);
             }
         }
+        state.nodes.insert(destination.to_owned(), node);
+        if state.fail_rename_after_move {
+            return Err(CoreError::new(
+                CoreErrorCode::Internal,
+                "injected lost rename response",
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn replace_file(
+        &self,
+        source: &RemotePath,
+        destination: &RemotePath,
+    ) -> Result<(), CoreError> {
+        let source = source.as_str();
+        let destination = destination.as_str();
+        let mut state = self.state.lock().await;
+        if state.posix_rename_unsupported {
+            return Err(CoreError::new(
+                CoreErrorCode::CapabilityUnavailable,
+                "SFTP 服务器不支持 posix-rename@openssh.com 原子覆盖，未写入远程文件，原文件与草稿已保留",
+                false,
+            ));
+        }
+        if state.fail_rename {
+            return Err(CoreError::new(
+                CoreErrorCode::Internal,
+                "injected rename failure",
+                true,
+            ));
+        }
+        if state.rename_leaves_source {
+            let node = state.nodes.get(source).cloned().ok_or_else(not_found)?;
+            state.nodes.insert(destination.to_owned(), node);
+            return Ok(());
+        }
+        let node = state.nodes.remove(source).ok_or_else(not_found)?;
         state.nodes.insert(destination.to_owned(), node);
         if state.fail_rename_after_move {
             return Err(CoreError::new(
@@ -1938,5 +1991,100 @@ fn file_mutation_contracts_serialize_with_camel_case_fields_and_statuses() {
     assert_eq!(
         serde_json::to_value(&mutation).unwrap(),
         json!({ "path": "/docs" })
+    );
+}
+
+#[tokio::test]
+async fn plain_rename_fails_when_destination_already_exists() {
+    let connector = FakeConnector::with_nodes([
+        ("/", FakeNode::directory()),
+        ("/etc", FakeNode::directory()),
+        ("/etc/src.conf", FakeNode::file("new\n")),
+        ("/etc/dst.conf", FakeNode::file("old\n")),
+    ])
+    .await;
+    let session = connector.open_scoped(&connection()).await.unwrap();
+
+    let err = session
+        .rename(
+            &RemotePath::try_new("/etc/src.conf").unwrap(),
+            &RemotePath::try_new("/etc/dst.conf").unwrap(),
+        )
+        .await
+        .expect_err("SFTP v3 rename must fail when destination exists");
+    assert_eq!(err.code(), CoreErrorCode::Conflict);
+    assert_eq!(
+        connector.node("/etc/dst.conf").await.unwrap().bytes,
+        b"old\n"
+    );
+    assert_eq!(
+        connector.node("/etc/src.conf").await.unwrap().bytes,
+        b"new\n"
+    );
+}
+
+#[tokio::test]
+async fn write_overwrites_existing_file_atomically_via_replace_file_and_cleans_up_temp() {
+    let old = "old-config\n";
+    let new = "new-config\n";
+    let connector = FakeConnector::with_nodes([
+        ("/", FakeNode::directory()),
+        ("/etc", FakeNode::directory()),
+        ("/etc/app.conf", FakeNode::file(old)),
+    ])
+    .await;
+    let service = RemoteFileService::new(Arc::new(connector.clone()));
+
+    let written = service
+        .write(
+            &connection(),
+            &RemotePath::try_new("/etc/app.conf").unwrap(),
+            new.to_owned(),
+            &sha256(old.as_bytes()),
+        )
+        .await
+        .expect("write should atomically overwrite via posix-rename@openssh.com");
+
+    assert_eq!(written.sha256, sha256(new.as_bytes()));
+    assert_eq!(
+        connector.node("/etc/app.conf").await.unwrap().bytes,
+        new.as_bytes()
+    );
+    assert_eq!(connector.paths().await, vec!["/", "/etc", "/etc/app.conf"]);
+}
+
+#[tokio::test]
+async fn write_fails_cleanly_and_preserves_original_when_posix_rename_is_unsupported() {
+    let old = "original-config\n";
+    let connector = FakeConnector::with_nodes([
+        ("/", FakeNode::directory()),
+        ("/etc", FakeNode::directory()),
+        ("/etc/app.conf", FakeNode::file(old)),
+    ])
+    .await
+    .posix_rename_unsupported()
+    .await;
+    let service = RemoteFileService::new(Arc::new(connector.clone()));
+
+    let error = service
+        .write(
+            &connection(),
+            &RemotePath::try_new("/etc/app.conf").unwrap(),
+            "replacement-config\n".to_owned(),
+            &sha256(old.as_bytes()),
+        )
+        .await
+        .expect_err("write must fail closed when posix-rename@openssh.com is unsupported");
+
+    assert_eq!(error.code(), CoreErrorCode::CapabilityUnavailable);
+    assert!(error.message().contains("posix-rename@openssh.com"));
+    assert_eq!(
+        connector.node("/etc/app.conf").await.unwrap().bytes,
+        old.as_bytes()
+    );
+    assert_eq!(
+        connector.paths().await,
+        vec!["/", "/etc", "/etc/app.conf"],
+        "temporary file must be removed on failure"
     );
 }
