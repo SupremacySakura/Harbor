@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and publish (e.g. v0.1.0)"
+        description: "Existing release tag to build and publish (e.g. v0.2.0)"
         required: true
         type: string
 
@@ -15,6 +15,7 @@ permissions:
   contents: read
 
 env:
+  CARGO_TERM_COLOR: always
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 concurrency:
@@ -25,7 +26,7 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     runs-on: ${{ matrix.platform }}
-    timeout-minutes: 120
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -33,17 +34,17 @@ jobs:
           - label: macOS Apple Silicon
             platform: macos-15
             target: aarch64-apple-darwin
-            bundles: dmg
+            formats: dmg,app
             artifact: harbor-macos-arm64
           - label: macOS Intel
             platform: macos-15
             target: x86_64-apple-darwin
-            bundles: dmg
+            formats: dmg,app
             artifact: harbor-macos-x64
           - label: Windows x64
             platform: windows-2025
             target: x86_64-pc-windows-msvc
-            bundles: nsis,msi
+            formats: wix,nsis
             artifact: harbor-windows-x64
 
     steps:
@@ -53,49 +54,103 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
+          targets: ${{ matrix.target }}
 
-      - name: Activate pinned pnpm with Corepack
-        shell: bash
-        run: |
-          corepack enable
-          corepack install --global pnpm@10.15.0
-          pnpm --version
-
-      - name: Select pinned Rust toolchain
+      - name: Show active Rust toolchain
         shell: bash
         run: |
           rustup show active-toolchain
           rustc --version
+          cargo --version
 
-      - name: Install dependencies
-        shell: bash
-        run: pnpm install --frozen-lockfile
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            release-${{ runner.os }}-${{ matrix.target }}-
 
       - name: Verify tag matches application version
         shell: bash
-        run: node scripts/release-notes.mjs verify "$RELEASE_TAG"
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "release tag must be SemVer vX.Y.Z, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          expected="${BASH_REMATCH[1]}"
 
-      - name: Build Tauri installers
+          read_pkg_ver() {
+            awk -F'"' '
+              /^\[package\]$/ { in_pkg = 1; next }
+              in_pkg && /^\[/ { exit }
+              in_pkg && /^version[[:space:]]*=/ {
+                print $2
+                exit
+              }
+            ' "$1" | tr -d '\r'
+          }
+
+          gpui_ver="$(read_pkg_ver apps/harbor-gpui/Cargo.toml)"
+          cli_ver="$(read_pkg_ver apps/harbor-cli/Cargo.toml)"
+          pkg_ver="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Packager.toml | tr -d '\r')"
+
+          if [[ "$gpui_ver" != "$expected" || "$cli_ver" != "$expected" || "$pkg_ver" != "$expected" ]]; then
+            echo "version mismatch: tag=$expected harbor-gpui=$gpui_ver harbor-cli=$cli_ver Packager.toml=$pkg_ver" >&2
+            exit 1
+          fi
+          echo "release version verified: $RELEASE_TAG"
+
+      - name: Install cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --version "0.11.8" --locked
+
+      - name: Build release binaries
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          BUNDLES: ${{ matrix.bundles }}
         run: |
-          pnpm tauri build \
-            --config src-tauri/tauri.release.conf.json \
-            --target "$TARGET" \
-            --bundles "$BUNDLES"
+          set -euo pipefail
+          cargo build --release --locked --target "$TARGET" -p harbor-gpui -p harbor-cli
+
+      - name: Package application bundles
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          FORMATS: ${{ matrix.formats }}
+        run: |
+          set -euo pipefail
+          rm -rf target/release dist
+          mkdir -p target/release
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/${TARGET}/release/harbor-desktop.exe" target/release/
+            cp "target/${TARGET}/release/harbor.exe" target/release/
+          else
+            cp "target/${TARGET}/release/harbor-desktop" target/release/
+            cp "target/${TARGET}/release/harbor" target/release/
+          fi
+
+          cargo packager --release --target "$TARGET" --formats "$FORMATS"
+
+          if [[ "$RUNNER_OS" == "macOS" && -d "dist/Harbor.app" ]]; then
+            ditto -c -k --sequesterRsrc --keepParent "dist/Harbor.app" "dist/Harbor-${TARGET}.app.zip"
+            rm -rf "dist/Harbor.app"
+          fi
+
+          ls -la dist
 
       - name: Upload installers
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: target/${{ matrix.target }}/release/bundle/
+          path: dist/
           if-no-files-found: error
           retention-days: 7
 
@@ -113,16 +168,6 @@ jobs:
           ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
-        with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
-
-      - name: Verify tag matches application version
-        shell: bash
-        run: node scripts/release-notes.mjs verify "$RELEASE_TAG"
-
       - name: Download installers
         uses: actions/download-artifact@v8
         with:
@@ -138,7 +183,7 @@ jobs:
           mkdir -p release
           mapfile -d '' installers < <(
             find release-assets -type f \
-              \( -iname '*.dmg' -o -iname '*.msi' -o -iname '*.exe' \) \
+              \( -iname '*.dmg' -o -iname '*.app.zip' -o -iname '*.msi' -o -iname '*.exe' \) \
               -print0 | sort -z
           )
 
@@ -152,24 +197,42 @@ jobs:
           done
 
           dmg_count="$(find release -maxdepth 1 -name '*.dmg' | wc -l | tr -d ' ')"
+          app_zip_count="$(find release -maxdepth 1 -name '*.app.zip' | wc -l | tr -d ' ')"
           msi_count="$(find release -maxdepth 1 -name '*.msi' | wc -l | tr -d ' ')"
           exe_count="$(find release -maxdepth 1 -name '*.exe' | wc -l | tr -d ' ')"
 
-          if [[ "$dmg_count" -ne 2 || "$msi_count" -ne 1 || "$exe_count" -ne 1 ]]; then
-            echo "unexpected installer count: dmg=$dmg_count msi=$msi_count exe=$exe_count" >&2
+          if [[ "$dmg_count" -ne 2 || "$app_zip_count" -ne 2 || "$msi_count" -ne 1 || "$exe_count" -ne 1 ]]; then
+            echo "unexpected installer count: dmg=$dmg_count app_zip=$app_zip_count msi=$msi_count exe=$exe_count" >&2
             exit 1
           fi
 
           (
             cd release
-            sha256sum -- *.dmg *.msi *.exe > SHA256SUMS.txt
+            sha256sum -- *.dmg *.app.zip *.msi *.exe > SHA256SUMS.txt
           )
 
           ls -lh release
 
-      - name: Generate release notes
+      - name: Extract release notes from CHANGELOG.md
         shell: bash
-        run: node scripts/release-notes.mjs notes "$RELEASE_TAG" release-notes.md
+        run: |
+          set -euo pipefail
+          awk -v heading="## [${RELEASE_TAG}]" '
+            index($0, heading) == 1 { found = 1; print; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [[ ! -s release-notes.md ]]; then
+            echo "CHANGELOG.md is missing section for ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+
+          {
+            echo
+            echo "---"
+            echo "> 完整安装步骤、构建方式、安全边界与常见问题请查阅 [README.md](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/README.md)。"
+          } >> release-notes.md
 
       - name: Create or update GitHub Release
         shell: bash

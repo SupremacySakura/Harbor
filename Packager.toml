@@ -1,0 +1,49 @@
+# Harbor Pure-Rust Desktop & CLI packaging configuration for `cargo-packager`.
+# Build both `harbor-desktop` (`apps/harbor-gpui`) and `harbor` (`apps/harbor-cli`)
+# in release mode before invoking `cargo packager`.
+
+name = "harbor-desktop"
+productName = "Harbor"
+version = "0.2.0"
+identifier = "com.harbor.desktop"
+publisher = "Harbor"
+description = "Local-first pure-Rust GPUI SSH desktop workbench with companion CLI control plane."
+category = "DeveloperTool"
+homepage = "https://github.com/SupremacySakura/Harbor"
+outDir = "dist"
+binariesDir = "target/release"
+
+formats = ["dmg", "app", "wix", "nsis"]
+
+icons = [
+  "assets/icons/32x32.png",
+  "assets/icons/128x128.png",
+  "assets/icons/128x128@2x.png",
+  "assets/icons/icon.icns",
+  "assets/icons/icon.ico",
+]
+
+# Main GPUI desktop application + companion `harbor` CLI binary.
+# cargo-packager automatically appends `.exe` on Windows targets.
+[[binaries]]
+path = "harbor-desktop"
+main = true
+
+[[binaries]]
+path = "harbor"
+main = false
+
+[macos]
+minimumSystemVersion = "13.0"
+frameworks = []
+# entitlements = "path/to/Entitlements.plist"
+
+[dmg]
+windowSize = { width = 660, height = 400 }
+
+[wix]
+languages = ["zh-CN", "en-US"]
+
+[nsis]
+installMode = "currentUser"
+displayLanguageSelector = false

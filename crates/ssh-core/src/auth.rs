@@ -163,6 +163,97 @@ fn validate_private_key_path(path: &PathBuf) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates SSH private key material before storing or replacing a keyring credential.
+///
+/// Rejects empty/whitespace-only inputs, single-line corrupted keys (for example,
+/// keys flattened by a single-line masked input), and malformed key blocks.
+///
+/// Passphrase-encrypted keys with valid multi-line PEM/OPENSSH/PKCS#8 block
+/// structure are accepted by format validation; note that the current keyring
+/// credential format still requires unencrypted keys when authenticating.
+pub fn validate_private_key_material(raw: &str) -> Result<(), CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (!trimmed.contains('\n') && !trimmed.contains('\r')) {
+        return Err(invalid_private_key_error());
+    }
+
+    match russh::keys::decode_secret_key(trimmed, None) {
+        Ok(_) => Ok(()),
+        Err(russh::keys::Error::KeyIsEncrypted) if has_valid_pem_block(trimmed, true) => Ok(()),
+        Err(_) if has_valid_encrypted_pkcs8_block(trimmed) => Ok(()),
+        Err(_) => Err(invalid_private_key_error()),
+    }
+}
+
+fn has_valid_encrypted_pkcs8_block(raw: &str) -> bool {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 {
+        return false;
+    }
+    let first = lines[0];
+    let last = lines[lines.len() - 1];
+    if first != "-----BEGIN ENCRYPTED PRIVATE KEY-----"
+        || last != "-----END ENCRYPTED PRIVATE KEY-----"
+    {
+        return false;
+    }
+    let body = &lines[1..lines.len() - 1];
+    !body.is_empty() && body.iter().all(|line| is_base64_line(line))
+}
+
+fn has_valid_pem_block(raw: &str, allow_headers: bool) -> bool {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 3 {
+        return false;
+    }
+    let Some(label) = lines[0]
+        .strip_prefix("-----BEGIN ")
+        .and_then(|rest| rest.strip_suffix("-----"))
+    else {
+        return false;
+    };
+    if label.is_empty() {
+        return false;
+    }
+    let expected_end = format!("-----END {label}-----");
+    if lines[lines.len() - 1] != expected_end {
+        return false;
+    }
+    let mut saw_body = false;
+    for line in &lines[1..lines.len() - 1] {
+        if allow_headers
+            && !saw_body
+            && (line.starts_with("Proc-Type:") || line.starts_with("DEK-Info:"))
+        {
+            continue;
+        }
+        if !is_base64_line(line) {
+            return false;
+        }
+        saw_body = true;
+    }
+    saw_body
+}
+
+fn is_base64_line(line: &str) -> bool {
+    !line.is_empty()
+        && line
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
+fn invalid_private_key_error() -> CoreError {
+    validation("SSH 私钥格式无效，请粘贴包含完整换行的 OpenSSH / PEM 私钥内容")
+}
+
 fn validation(message: &str) -> CoreError {
     CoreError::new(CoreErrorCode::Validation, message, false)
 }

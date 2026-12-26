@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Harbor GPUI v2 — 3 套可交互 UI 原型对比</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+    background: #F6F7F9; color: #16181D; line-height: 1.55; padding: 48px 28px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  header { margin-bottom: 34px; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 11.5px; font-weight: 600; color: #3B5BDB;
+    background: rgba(59,91,219,0.1); padding: 3px 10px; border-radius: 999px; margin-bottom: 12px;
+  }
+  h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; margin-bottom: 8px; }
+  .lead { font-size: 14px; color: #525866; max-width: 780px; }
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 28px; }
+  @media (max-width: 900px) { .cards { grid-template-columns: 1fr; } }
+  .card {
+    background: #FFFFFF; border: 1px solid rgba(15,23,42,0.09); border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column;
+    box-shadow: 0 4px 16px rgba(15,23,42,0.05); transition: transform .15s, box-shadow .15s;
+  }
+  .card:hover { transform: translateY(-2px); box-shadow: 0 12px 28px rgba(15,23,42,0.09); }
+  .swatch-banner { height: 112px; padding: 14px; display: flex; gap: 8px; border-bottom: 1px solid rgba(15,23,42,0.07); }
+  .mini-sb { width: 28%; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+  .mini-main { flex: 1; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .mini-bar { height: 6px; border-radius: 3px; }
+  .mini-split { flex: 1; display: flex; gap: 6px; }
+  .mini-pane { flex: 1; border-radius: 4px; }
+
+  .card-body { padding: 18px 20px 20px; flex: 1; display: flex; flex-direction: column; }
+  .card-num { font-size: 11px; font-weight: 600; color: #7B8392; letter-spacing: 0.06em; text-transform: uppercase; }
+  .card h2 { font-size: 17px; font-weight: 600; margin: 4px 0 8px; }
+  .card p { font-size: 13px; color: #4B5563; margin-bottom: 14px; flex: 1; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+  .chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #F1F3F6; color: #4B5563; }
+  .open-btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600;
+    background: #16181D; color: #FFFFFF; transition: opacity .15s;
+  }
+  .open-btn:hover { opacity: 0.88; }
+
+  .tips {
+    margin-top: 28px; background: #FFFFFF; border: 1px solid rgba(15,23,42,0.08);
+    border-radius: 12px; padding: 18px 22px;
+  }
+  .tips h3 { font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+  .tips ul { padding-left: 18px; color: #4B5563; font-size: 13px; display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; }
+  @media (max-width: 720px) { .tips ul { grid-template-columns: 1fr; } }
+  code { font-family: "SF Mono", "IBM Plex Mono", monospace; font-size: 12px; background: #F1F3F6; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">Harbor Pure-Rust GPUI 重构 · 阶段 1 视觉原型</div>
+      <h1>选择 Harbor 新版 UI 视觉方向</h1>
+      <p class="lead">
+        三套原型共享完全一致的交互引擎、同服务器分屏工作区与 <code>harbor-cli</code> 实时 AI Agent 围观体验，且所有视觉 Token 均可 1:1 映射到 <code>gpui-component</code>。点开任意卡片即可体验，顶部导航条支持一键互切对比。
+      </p>
+    </header>
+
+    <section class="cards">
+      <article class="card">
+        <div class="swatch-banner" style="background:#EAEDF2;">
+          <div class="mini-sb" style="background:#F3F4F6;border:1px solid rgba(15,23,42,0.08);">
+            <div class="mini-bar" style="width:60%;background:#007AFF;"></div>
+            <div class="mini-bar" style="width:85%;background:#D1D5DB;"></div>
+            <div class="mini-bar" style="width:72%;background:#E5E7EB;"></div>
+          </div>
+          <div class="mini-main" style="background:#FFFFFF;border:1px solid rgba(15,23,42,0.08);">
+            <div class="mini-bar" style="width:45%;background:#E5E7EB;"></div>
+            <div class="mini-split">
+              <div class="mini-pane" style="background:#16181D;"></div>
+              <div class="mini-pane" style="background:#F7F8FA;border:1px solid #E5E7EB;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="card-num">Option 01 · Dual Theme</div>
+          <h2>Apple 原生浅灰白 (Clarity)</h2>
+          <p>清透克制的现代桌面原生感：浅灰侧栏 + 纯白工作区 + 分段控制器 Tab + 卡片式圆角终端，内置一键预览暗色态。</p>
+          <div class="chips">
+            <span class="chip">亮 / 暗双主题</span>
+            <span class="chip">原生分段 Tab</span>
+            <span class="chip">系统蓝强调</span>
+            <span class="chip">9px 圆角</span>
+          </div>
+          <a class="open-btn" href="./01-apple-clarity.html">打开原型 01 →</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="swatch-banner" style="background:#EAE5DC;">
+          <div class="mini-sb" style="background:#F6F4EE;border:1px solid #E2DDD2;">
+            <div class="mini-bar" style="width:60%;background:#C85A17;"></div>
+            <div class="mini-bar" style="width:85%;background:#DCD6CA;"></div>
+            <div class="mini-bar" style="width:70%;background:#E7E2D8;"></div>
+          </div>
+          <div class="mini-main" style="background:#FCFBF8;border:1px solid #E2DDD2;">
+            <div class="mini-bar" style="width:48%;background:#E2DDD2;"></div>
+            <div class="mini-split">
+              <div class="mini-pane" style="background:#1E1D1A;"></div>
+              <div class="mini-pane" style="background:#FFFFFF;border:1px solid #E8E3D9;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="card-num">Option 02 · Warm Dual + Light Term</div>
+          <h2>暖纸极简 (Atelier)</h2>
+          <p>Notion / Linear 浅色式的温润低疲劳纸面质感：柔和米白侧栏 + 极简下划线 Tab + 暖橙 Agent 徽标，额外支持切换护眼浅色终端。</p>
+          <div class="chips">
+            <span class="chip">暖白 / 暖夜双主题</span>
+            <span class="chip">极简下划线 Tab</span>
+            <span class="chip">可选浅色终端</span>
+            <span class="chip">5px 轻圆角</span>
+          </div>
+          <a class="open-btn" href="./02-warm-paper.html">打开原型 02 →</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="swatch-banner" style="background:#08090C;">
+          <div class="mini-sb" style="background:#111318;border:1px solid rgba(255,255,255,0.08);">
+            <div class="mini-bar" style="width:60%;background:#5E6AD2;"></div>
+            <div class="mini-bar" style="width:85%;background:#262A36;"></div>
+            <div class="mini-bar" style="width:72%;background:#1C1F29;"></div>
+          </div>
+          <div class="mini-main" style="background:#0B0C0F;border:1px solid rgba(255,255,255,0.08);">
+            <div class="mini-bar" style="width:45%;background:#222633;"></div>
+            <div class="mini-split">
+              <div class="mini-pane" style="background:#090A0D;border:1px solid rgba(255,255,255,0.06);"></div>
+              <div class="mini-pane" style="background:#14171D;border:1px solid rgba(255,255,255,0.06);"></div>
+            </div>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="card-num">Option 03 · Dark Reference</div>
+          <h2>现代暗色工程台 (Obsidian)</h2>
+          <p>Zed / Linear Dark / Ghostty 风格的高密度零边距暗色工程台：无缝沉浸终端、微妙发光状态灯与极高信息密度，可作为暗色对照标杆。</p>
+          <div class="chips">
+            <span class="chip">零边距分屏</span>
+            <span class="chip">高信息密度</span>
+            <span class="chip">无缝终端沉浸</span>
+            <span class="chip">靛蓝 + 青色</span>
+          </div>
+          <a class="open-btn" href="./03-modern-dark.html">打开原型 03 →</a>
+        </div>
+      </article>
+    </section>
+
+    <section class="tips">
+      <h3>推荐上手体验的交互点（3 套原型全部可点）</h3>
+      <ul>
+        <li>点右上角 <code>▶ 模拟 AI 执行</code>：观看 <code>AI · Claude Code</code> 独立终端实时流式敲命令并重启 <code>redis-session</code></li>
+        <li>AI 执行期间按 <code>Ctrl+C</code> 或在底部终端输入框直接回车：体验“键盘不锁死、随时无缝人工接管”</li>
+        <li>拖拽终端与右侧面板中间的分割线，或切换右侧分屏为 <code>文件 / 监控 / Docker</code></li>
+        <li>在右侧 SFTP 文件列表点击 <code>harbor-api.conf</code> 或 <code>docker-compose.yml</code>：体验内置轻量代码编辑器与 <code>⌘S</code> 保存</li>
+        <li>点底部状态栏的 <code>本机 CLI 控制面</code> 开关或 <code>一键熔断</code>：测试安全切断外部 Agent 接入</li>
+        <li>按 <code>⌘K</code> / <code>Ctrl+K</code> 打开命令面板，或在左侧切换离线/待配凭据服务器</li>
+      </ul>
+    </section>
+  </div>
+</body>
+</html>

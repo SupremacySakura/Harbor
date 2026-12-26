@@ -38,7 +38,7 @@ Server 的逻辑分组（如"生产"、"测试"、"个人"），用于在左侧�
 
 用户当前正在操作的 Server 上下文。打开某个 Server 即进入其 Workspace；同时只能有一个 Workspace 处于激活状态。
 
-**组成**：顶部信息条 + 4 个 Tab（Terminal / Files / Monitoring / Docker）。
+**组成**：顶部信息条 + 4 个 Tab（Terminal / Files / Monitoring / Docker）+ 可选工作区内 **Split Pane**（并排双栏）+ 底部状态栏（含 CLI IPC 总开关与一键熔断）。
 
 ---
 
@@ -50,7 +50,7 @@ Workspace 内的四个功能视图之一：**Terminal / Files / Monitoring / Doc
 
 ## Session
 
-Terminal Tab 内的一个独立 SSH 终端连接（对应一个 xterm.js 实例）。同一个 Workspace 可同时打开多个 Session（嵌套 Tab），最多 8 个并发。
+Terminal Tab 内的一个独立 SSH 终端连接（由 `crates/harbor-terminal` 基于 `alacritty_terminal` 驱动，并在 GPUI `TerminalView` 中渲染）。同一个 Workspace 可同时打开多个 Session（嵌套 Tab），最多 8 个并发。
 
 **与 SSH 连接的关系**：一个 Session 对应一条独立的 SSH channel；多条 Session 可复用同一条 SSH 连接（多路复用），也可独立建连，实现细节由 `ssh-core` 决定。
 
@@ -75,7 +75,7 @@ Server 最近一次成功建立 SSH 连接的时间戳（Unix epoch，秒）。�
 
 ## Command History
 
-客户端在 Terminal Session 中执行过的命令记录，**仅存于浏览器 IndexedDB**（不入 SQLite），用于 Ctrl+R 模糊搜索。每条记录包含：命令文本、Server ID、执行时间。
+客户端在 Terminal Session 中执行过的命令记录，**仅存于内存（按 Server 隔离，不入 SQLite）**，用于 Ctrl+R 模糊搜索。每条记录包含：命令文本、Server ID、执行时间。
 
 ---
 
@@ -109,6 +109,26 @@ Server 上的文件系统路径。**必须经过 `RemotePath::try_new` 校验**�
 
 ---
 
+## Split Pane
+
+Workspace 内的**零边距可拖拽双栏视图**，允许用户在当前服务器上下文中将主终端与 SFTP 文件/配置编辑器、系统监控或 Docker 管理并排显示，且在切换单栏/双栏时不销毁任一视图状态。
+
+---
+
+## CLI Control Plane (`harbor-ipc` / `harbor` CLI)
+
+随 Harbor 桌面端伴生分发的本地控制面（`crates/harbor-ipc` + `apps/harbor-cli` 二进制 `harbor`），仅通过当前 OS 用户隔离的本地 IPC（macOS/Unix Domain Socket `0o600`、Windows Named Pipe `reject_remote_clients(true)`）接收 NDJSON RPC 请求，绝不监听 TCP 或暴露 Keychain 凭据。桌面端状态栏提供总开关与“一键熔断”控制（`CliControlGate`）。
+
+---
+
+## Agent Session
+
+由外部 AI Agent（如 Claude Code、Codex）经 `harbor` CLI 请求打开并标记 `is_agent = true` 的**实时可见终端 Session**。在 UI 中以紫色脉冲徽章 `● AI · <agent>` 标示，所有命令与输出对用户完全透明，支持随时键入或按 `Ctrl+C` 无阻塞人工接管。
+
+**边界说明**：Agent Session **不是**旧 OpsPilot 中已删除的内置 AI 运行时（`AgentRuntime` / `TaskEngine` / `Audit`）；Harbor 本身保持零内置 LLM、零模型配置与零审批网关（见 [ADR 0001](./docs/adr/0001-remove-ai-and-task-engine.md) 与 [ADR 0005](./docs/adr/0005-gpui-pure-rust-and-cli-control-plane.md)）。
+
+---
+
 ## 易混淆术语对照
 
 | 术语 A | 术语 B | 区别 |
@@ -117,14 +137,15 @@ Server 上的文件系统路径。**必须经过 `RemotePath::try_new` 校验**�
 | Tab | Session | Tab 是 Workspace 内的 4 个功能视图之一；Session 是 Terminal Tab 内的多个 SSH 终端连接。 |
 | Credential | SecretRef | Credential 是敏感数据本体（只在 Keychain）；SecretRef 是指向它的指针（可入 SQLite）。 |
 | Group | Tag | v1 只有 Group（单层级、互斥）；没有 Tag（多对多）。 |
+| Agent Session | 内置 AgentRuntime | Agent Session 是外部工具经 `harbor` CLI 驱动的可见终端；Harbor 不内置 LLM、TaskEngine 或 Audit。 |
 
 ---
 
 ## 已删除术语（仅作历史参考）
 
-以下术语曾存在于旧 OpsPilot 中，v1 重构后**不再使用**，代码与文档中不应再出现：
+以下术语曾存在于旧 OpsPilot 中，v1 重构后**不再使用**（见 ADR 0001），代码与文档中不得恢复：
 
-- **Agent / AgentRuntime / AgentBridge / AgentTool**：AI 助手相关（已完全移除）。
+- **AgentRuntime / AgentBridge / AgentTool**：内置 AI 助手 Sidecar 与工具桥接运行时（已永久移除；与外部 CLI 驱动的 **Agent Session** 无关）。
 - **TaskEngine / OperationGateway / Approval**：AI 自治执行所需的任务引擎与审批网关（纯人工 UI 操作不需要）。
 - **Audit**：操作审计（v1 自用工具不做）。
 - **Project / ReleaseDeployer**：项目部署流水线（v1 不做）。

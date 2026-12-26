@@ -8,11 +8,14 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  m0:
-    name: M0 (${{ matrix.os }})
+  rust:
+    name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -26,71 +29,36 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js 24
-        uses: actions/setup-node@v7
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version-file: .nvmrc
-          package-manager-cache: false
+          components: rustfmt, clippy
 
-      - name: Activate pinned pnpm with Corepack
-        run: |
-          corepack enable
-          corepack install --global pnpm@10.15.0
-          pnpm --version
-
-      - name: Configure pnpm store
-        run: pnpm config set store-dir "${{ runner.temp }}/pnpm-store"
-
-      - name: Cache pnpm store
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/pnpm-store
-          key: m0-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ hashFiles('pnpm-lock.yaml', 'Cargo.lock', 'rust-toolchain.toml') }}
-
-      - name: Select pinned Rust toolchain
+      - name: Show active Rust toolchain
         run: |
           rustup show active-toolchain
           rustc --version
+          cargo --version
 
-      - name: Cache Cargo registry
+      - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: m0-${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('pnpm-lock.yaml', 'Cargo.lock', 'rust-toolchain.toml') }}
+            target
+          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            rust-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Install Playwright Chromium
-        run: pnpm exec playwright install chromium
-
-      - name: Check formatting and lint
-        run: |
-          cargo fmt --check
-          pnpm lint
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Check cross-runtime contracts
-        run: pnpm contracts:check
-
-      - name: Run TypeScript tests
-        run: pnpm test
-
-      - name: Run cross-boundary integration tests
-        run: pnpm test:integration
-
-      - name: Run Rust tests
-        run: cargo test --workspace
+      - name: Check formatting
+        run: cargo fmt --check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run renderer E2E
-        run: pnpm test:e2e:renderer
+      - name: Run workspace tests
+        run: cargo test --workspace
 
-      - name: Build debug desktop shell
-        run: pnpm tauri build --debug
+      - name: Build workspace
+        run: cargo build --workspace
